@@ -1,0 +1,17 @@
+# Dependencies
+node_modules/
+
+# Build & generated assets
+dist/
+public/stockfish/
+coverage/
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+
+# Environment files
+.env
+.env.local
+.env.*.local
