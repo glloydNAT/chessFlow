@@ -33,6 +33,7 @@ export function getBundledStockfishPath(): string {
 export interface UciEngineOptions {
   threads?: number;
   hashMb?: number;
+  evalTimeoutMs?: number;
 }
 
 /**
@@ -80,8 +81,11 @@ export class HeadlessUciEngine {
       }
     });
 
+    // Drain stderr so pipe buffer never blocks long runs
+    this.proc.stderr.resume();
+
     this.proc.on('error', (err) => {
-      throw new Error(`UCI engine error: ${err.message}`);
+      console.error(`[chessflow-uci] Engine process error: ${err.message}`);
     });
 
     let engineName = this.binaryPath || 'Stockfish 17.1 Lite (Node)';
@@ -137,14 +141,73 @@ export class HeadlessUciEngine {
   }
 
   async newGame(): Promise<void> {
-    this.sendRaw('ucinewgame');
-    await this.sendAndWaitFor('isready', (line) => line === 'readyok');
+    if (!this.proc || this.proc.killed || this.proc.exitCode !== null) {
+      await this.quit();
+      await this.init();
+      return;
+    }
+    try {
+      this.sendRaw('ucinewgame');
+      await this.sendAndWaitFor('isready', (line) => line === 'readyok');
+    } catch {
+      await this.quit();
+      await this.init();
+    }
+  }
+
+  private runGoWithRecovery(goCmd: string, softTimeoutMs: number): Promise<string[]> {
+    return new Promise((resolvePromise) => {
+      const collected: string[] = [];
+      let stopSent = false;
+      let hardTimer: ReturnType<typeof setTimeout> | undefined;
+
+      const finish = (lines: string[]) => {
+        clearTimeout(softTimer);
+        if (hardTimer) clearTimeout(hardTimer);
+        const idx = this.lineWaiters.indexOf(onLine);
+        if (idx !== -1) this.lineWaiters.splice(idx, 1);
+        resolvePromise(lines);
+      };
+
+      const onLine = (line: string) => {
+        collected.push(line);
+        if (line.startsWith('bestmove ')) {
+          finish(collected);
+        }
+      };
+
+      const softTimer = setTimeout(() => {
+        if (stopSent) return;
+        stopSent = true;
+        this.sendRaw('stop');
+        hardTimer = setTimeout(async () => {
+          // Engine hung even after `stop`: remove listener, restart cleanly, then return partial lines
+          console.warn(
+            `[chessflow-uci] Hard timeout after stop on "${goCmd}"; restarting engine.`,
+          );
+          const partial = [...collected];
+          const idx = this.lineWaiters.indexOf(onLine);
+          if (idx !== -1) this.lineWaiters.splice(idx, 1);
+          await this.quit();
+          await this.init();
+          finish(partial);
+        }, 5000);
+      }, softTimeoutMs);
+
+      this.lineWaiters.push(onLine);
+      this.sendRaw(goCmd);
+    });
   }
 
   async evaluatePosition(
     fen: string,
     opts: { depth?: number; movetimeMs?: number; multipv?: number },
   ): Promise<HeadlessEvalResult> {
+    if (!this.proc || this.proc.killed || this.proc.exitCode !== null) {
+      await this.quit();
+      await this.init();
+    }
+
     const multipv = Math.max(1, opts.multipv ?? 1);
     if (multipv !== this.currentMultiPv) {
       this.currentMultiPv = multipv;
@@ -159,8 +222,9 @@ export class HeadlessUciEngine {
       ? `go movetime ${opts.movetimeMs}`
       : `go depth ${opts.depth ?? 10}`;
 
-    const rawLines = await this.sendAndWaitFor(goCmd, (line) =>
-      line.startsWith('bestmove '),
+    const rawLines = await this.runGoWithRecovery(
+      goCmd,
+      this.uciOptions.evalTimeoutMs ?? 30000,
     );
 
     const byMultiPv = new Map<number, EnginePvLine>();
@@ -180,6 +244,9 @@ export class HeadlessUciEngine {
   }
 
   async quit(): Promise<void> {
+    this.lineWaiters = [];
+    this.buffer = '';
+    this.currentMultiPv = 1;
     if (!this.proc) return;
     try {
       this.sendRaw('quit');

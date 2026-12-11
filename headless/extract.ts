@@ -52,6 +52,8 @@ export interface ExtractConfig {
   workers?: number;
   threads?: number;
   hashMb?: number;
+  evalTimeoutMs?: number;
+  progressMs?: number;
   shardIndex?: number;
   shardTotal?: number;
 }
@@ -101,6 +103,10 @@ export function parseCliArgs(argv: string[]): ExtractConfig {
       cfg.threads = Math.max(1, Math.round(Number(argv[++i])));
     } else if (arg === '--hash' && argv[i + 1]) {
       cfg.hashMb = Math.max(1, Math.round(Number(argv[++i])));
+    } else if (arg === '--eval-timeout' && argv[i + 1]) {
+      cfg.evalTimeoutMs = Math.max(1000, Math.round(Number(argv[++i])));
+    } else if (arg === '--progress-ms' && argv[i + 1]) {
+      cfg.progressMs = Math.max(500, Math.round(Number(argv[++i])));
     } else if (arg === '--shard-index' && argv[i + 1]) {
       cfg.shardIndex = Math.max(0, Math.round(Number(argv[++i])));
     } else if (arg === '--shard-total' && argv[i + 1]) {
@@ -191,6 +197,8 @@ function buildWorkerArgs(cfg: ExtractConfig, shardIdx: number, shardTotal: numbe
   args.push('--sample-every', String(cfg.sampleEvery));
   if (cfg.threads !== undefined) args.push('--threads', String(cfg.threads));
   if (cfg.hashMb !== undefined) args.push('--hash', String(cfg.hashMb));
+  if (cfg.evalTimeoutMs !== undefined) args.push('--eval-timeout', String(cfg.evalTimeoutMs));
+  if (cfg.progressMs !== undefined) args.push('--progress-ms', String(cfg.progressMs));
   args.push('--workers', '1', '--shard-index', String(shardIdx), '--shard-total', String(shardTotal));
   return args;
 }
@@ -231,6 +239,60 @@ async function mergeShardedFiles(
   await new Promise<void>((res) => outStream.end(() => res()));
 }
 
+function formatDuration(totalSeconds: number): string {
+  if (!Number.isFinite(totalSeconds) || totalSeconds < 0) return '?';
+  const s = Math.round(totalSeconds);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m${String(rem).padStart(2, '0')}s`;
+  return `${rem}s`;
+}
+
+async function countTargetGames(cfg: ExtractConfig): Promise<number | null> {
+  if (cfg.useSample) {
+    return Math.min(SAMPLE_PGNS.length, cfg.maxGames);
+  }
+  if (!cfg.inputPath) return null;
+
+  let count = 0;
+  const rl = createInterface({
+    input: createReadStream(cfg.inputPath, { encoding: 'utf8' }),
+    crlfDelay: Infinity,
+  });
+  for await (const line of rl) {
+    if (/^\[\s*Event\s+"/.test(line)) {
+      count += 1;
+      if (count >= cfg.maxGames) {
+        rl.close();
+        break;
+      }
+    }
+  }
+  return Math.min(count, cfg.maxGames);
+}
+
+function formatProgressSummary(
+  gamesDone: number,
+  pliesDone: number,
+  targetGames: number | null,
+  startedAtMs: number,
+  workerSuffix = '',
+): string {
+  const elapsedSec = Math.max(0.1, (Date.now() - startedAtMs) / 1000);
+  const rate = gamesDone / elapsedSec;
+  const pct =
+    targetGames && targetGames > 0
+      ? `/${targetGames} (${((100 * gamesDone) / targetGames).toFixed(1)}%)`
+      : '';
+  const eta =
+    targetGames && targetGames > gamesDone && rate > 0
+      ? ` | ETA ${formatDuration((targetGames - gamesDone) / rate)}`
+      : '';
+  return `[chessflow-extract] Progress: ${gamesDone}${pct} games | ${pliesDone} plies | ${rate.toFixed(2)} games/s${eta}${workerSuffix}`;
+}
+
 async function runParallelExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
   const workers = Math.max(1, cfg.workers ?? 1);
   mkdirSync(cfg.outDir, { recursive: true });
@@ -242,53 +304,134 @@ async function runParallelExtraction(cfg: ExtractConfig): Promise<ExtractStats> 
   const cmd = existsSync(localTsx) ? localTsx : 'npx';
   const shardDirs = Array.from({ length: workers }, (_, i) => join(shardsRoot, `w${i}`));
 
-  console.log(`[chessflow-extract] Spawning ${workers} parallel worker(s)...`);
+  const targetGames = await countTargetGames(cfg);
+  const startedAtMs = Date.now();
+  const progressMs = cfg.progressMs ?? 10000;
 
-  const statsPerWorker = await Promise.all(
-    shardDirs.map(
-      (shardDir, idx) =>
-        new Promise<ExtractStats>((resolvePromise, reject) => {
-          mkdirSync(shardDir, { recursive: true });
-          const workerArgs = buildWorkerArgs(cfg, idx, workers, shardDir);
-          const spawnArgs = existsSync(localTsx)
-            ? [EXTRACT_FILE, ...workerArgs]
-            : ['tsx', EXTRACT_FILE, ...workerArgs];
-
-          const child = spawn(cmd, spawnArgs, {
-            stdio: ['ignore', 'pipe', 'pipe'],
-          });
-
-          let stdout = '';
-          let stderr = '';
-          child.stdout.on('data', (d: Buffer) => {
-            stdout += d.toString('utf8');
-          });
-          child.stderr.on('data', (d: Buffer) => {
-            stderr += d.toString('utf8');
-          });
-
-          child.on('error', reject);
-          child.on('close', (code) => {
-            if (code !== 0) {
-              reject(
-                new Error(
-                  `Worker ${idx} exited with code ${code}: ${stderr || stdout}`,
-                ),
-              );
-              return;
-            }
-            const m = stdout.match(
-              /Done:\s+(\d+)\s+games,\s+(\d+)\s+plies,\s+(\d+)\s+candidates/,
-            );
-            resolvePromise({
-              gamesProcessed: m ? Number(m[1]) : 0,
-              pliesWritten: m ? Number(m[2]) : 0,
-              candidatesWritten: m ? Number(m[3]) : 0,
-            });
-          });
-        }),
-    ),
+  console.log(
+    `[chessflow-extract] Spawning ${workers} parallel worker(s)${targetGames !== null ? ` (~${targetGames} target games)` : ''}...`,
   );
+
+  const workerGames = new Array<number>(workers).fill(0);
+  const workerPlies = new Array<number>(workers).fill(0);
+  const workerDone = new Array<boolean>(workers).fill(false);
+  let completedWorkers = 0;
+
+  const logProgress = () => {
+    const totalGames = workerGames.reduce((a, b) => a + b, 0);
+    const totalPlies = workerPlies.reduce((a, b) => a + b, 0);
+    const counts = workerGames
+      .map((g, i) => `w${i}:${g}${workerDone[i] ? '✓' : ''}`)
+      .join(' ');
+    console.log(
+      formatProgressSummary(
+        totalGames,
+        totalPlies,
+        targetGames,
+        startedAtMs,
+        ` | workers ${workers - completedWorkers}/${workers} [${counts}]`,
+      ),
+    );
+  };
+
+  const progressTimer = setInterval(logProgress, progressMs);
+  progressTimer.unref();
+
+  let statsPerWorker: ExtractStats[];
+  try {
+    statsPerWorker = await Promise.all(
+      shardDirs.map(
+        (shardDir, idx) =>
+          new Promise<ExtractStats>((resolvePromise, reject) => {
+            mkdirSync(shardDir, { recursive: true });
+            const workerArgs = buildWorkerArgs(cfg, idx, workers, shardDir);
+            const spawnArgs = existsSync(localTsx)
+              ? [EXTRACT_FILE, ...workerArgs]
+              : ['tsx', EXTRACT_FILE, ...workerArgs];
+
+            const child = spawn(cmd, spawnArgs, {
+              stdio: ['ignore', 'pipe', 'pipe'],
+            });
+
+            let lineBuf = '';
+            let doneStats: ExtractStats | null = null;
+            let stderr = '';
+
+            child.stdout.on('data', (d: Buffer) => {
+              lineBuf += d.toString('utf8');
+              const lines = lineBuf.split(/\r?\n/);
+              lineBuf = lines.pop() ?? '';
+              for (const line of lines) {
+                const prog = line.match(
+                  /^\[progress\]\s+worker=\d+\s+games=(\d+)\s+plies=(\d+)/,
+                );
+                if (prog) {
+                  workerGames[idx] = Number(prog[1]);
+                  workerPlies[idx] = Number(prog[2]);
+                  continue;
+                }
+                const doneMatch = line.match(
+                  /Done:\s+(\d+)\s+games,\s+(\d+)\s+plies,\s+(\d+)\s+candidates/,
+                );
+                if (doneMatch) {
+                  doneStats = {
+                    gamesProcessed: Number(doneMatch[1]),
+                    pliesWritten: Number(doneMatch[2]),
+                    candidatesWritten: Number(doneMatch[3]),
+                  };
+                  workerGames[idx] = doneStats.gamesProcessed;
+                  workerPlies[idx] = doneStats.pliesWritten;
+                }
+              }
+            });
+            child.stderr.on('data', (d: Buffer) => {
+              stderr += d.toString('utf8');
+            });
+
+            child.on('error', reject);
+            child.on('close', (code) => {
+              if (lineBuf.trim()) {
+                const doneMatch = lineBuf.match(
+                  /Done:\s+(\d+)\s+games,\s+(\d+)\s+plies,\s+(\d+)\s+candidates/,
+                );
+                if (doneMatch) {
+                  doneStats = {
+                    gamesProcessed: Number(doneMatch[1]),
+                    pliesWritten: Number(doneMatch[2]),
+                    candidatesWritten: Number(doneMatch[3]),
+                  };
+                }
+              }
+              if (code !== 0) {
+                reject(
+                  new Error(
+                    `Worker ${idx} exited with code ${code}: ${stderr}`,
+                  ),
+                );
+                return;
+              }
+              const finalStats = doneStats ?? {
+                gamesProcessed: workerGames[idx],
+                pliesWritten: workerPlies[idx],
+                candidatesWritten: 0,
+              };
+              workerGames[idx] = finalStats.gamesProcessed;
+              workerPlies[idx] = finalStats.pliesWritten;
+              workerDone[idx] = true;
+              completedWorkers += 1;
+              console.log(
+                `[chessflow-extract] Worker ${idx + 1}/${workers} finished: ${finalStats.gamesProcessed} games, ${finalStats.pliesWritten} plies (${completedWorkers}/${workers} done)`,
+              );
+              resolvePromise(finalStats);
+            });
+          }),
+      ),
+    );
+  } finally {
+    clearInterval(progressTimer);
+  }
+
+  console.log(`[chessflow-extract] Merging ${workers} shard(s) into ${cfg.outDir}...`);
 
   const tables = cfg.emitCandidates
     ? ['games', 'plies', 'candidates']
@@ -336,6 +479,7 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
     engine = new HeadlessUciEngine(cfg.enginePath, {
       threads: cfg.threads,
       hashMb: cfg.hashMb,
+      evalTimeoutMs: cfg.evalTimeoutMs,
     });
     const engineName = await engine.init();
     if (cfg.shardIndex === undefined || cfg.shardIndex === 0) {
@@ -355,6 +499,11 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
   let rawIdx = 0;
   const shardIndex = cfg.shardIndex ?? 0;
   const shardTotal = cfg.shardTotal ?? 1;
+  const isWorker = cfg.shardIndex !== undefined;
+  const startedAtMs = Date.now();
+  const progressMs = cfg.progressMs ?? 10000;
+  let lastProgressAt = startedAtMs;
+  const singleTargetGames = isWorker ? null : await countTargetGames(cfg);
 
   async function* rawGameSource(): AsyncGenerator<string> {
     if (cfg.inputPath) {
@@ -640,6 +789,26 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
       }
 
       gamesProcessed += 1;
+
+      const now = Date.now();
+      if (isWorker) {
+        if (gamesProcessed % 10 === 0 || now - lastProgressAt >= 4000) {
+          console.log(
+            `[progress] worker=${shardIndex} games=${gamesProcessed} plies=${pliesWritten} candidates=${candidatesWritten}`,
+          );
+          lastProgressAt = now;
+        }
+      } else if (now - lastProgressAt >= progressMs) {
+        console.log(
+          formatProgressSummary(
+            gamesProcessed,
+            pliesWritten,
+            singleTargetGames,
+            startedAtMs,
+          ),
+        );
+        lastProgressAt = now;
+      }
     }
   } finally {
     await engine?.quit();
