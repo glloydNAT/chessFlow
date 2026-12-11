@@ -1,6 +1,6 @@
 # ChessFlow
 
-An interactive chess analysis and play web app that renders **per-ply heatmaps** of cumulative piece-generated threat and square control for both sides, paired with PGN exploration and UCI chess engine integration.
+An interactive chess analysis, play, and research suite that renders **per-ply heatmaps** of cumulative piece-generated threat and square control, streams large PGN archives through a **headless feature extractor**, and evaluates the role of threat in gameplay with a **Python statistical analysis module**.
 
 ## Features
 
@@ -9,13 +9,17 @@ An interactive chess analysis and play web app that renders **per-ply heatmaps**
   - **Layer Views**: **Net Balance** (White vs. Black), **White**, **Black**, and **Tension** (contested squares).
   - **Calculation Options**: Toggle **Count (+1)** vs. **Piece Value** weighting, **X-Ray Batteries** (aligned friendly sliders), numeric square badges, heatmap opacity, and a **Blue / Orange** colorblind-safe palette.
   - **Square Inspector**: Hover any square (or right-click to pin) to inspect exact piece-by-piece `attack`, `defend`, and `control` contributors with directional rays drawn on the board.
-- **PGN Explorer & What-If Branching**
+- **PGN Explorer, What-If Branching & CSV Export**
   - Load `.pgn` files via file picker, drag-and-drop, or raw text paste (single- and multi-game PGN files supported), or explore bundled classic games.
   - Step through plies with the scrubber, move list, keyboard shortcuts, auto-play controls, and a clickable per-ply control & tension sparkline.
-  - Play moves directly on the board from any historical ply to create a live variation branch, or restore the original PGN line with one click.
+  - Play moves directly on the board from any historical ply to create a live variation branch, restore the original PGN line with one click, or export per-ply threat features via **Export Threat CSV**.
 - **Engine Integration (Stockfish WASM + Local UCI Bridge)**
   - **Stockfish 17.1 Lite WASM** runs in a browser Web Worker out-of-the-box for **Analyze** mode (evaluation bar, best-move arrow, MultiPV lines) or **Play as White / Play as Black** (adjustable search depth and skill level).
   - **Optional Local UCI Bridge** (`bridge/server.ts`) relays WebSocket UCI commands to any native UCI binary installed on your machine (such as native Stockfish or Leela Chess Zero).
+- **Headless PGN Dataset Extractor (`headless/`)**
+  - Streams multi-game `.pgn` files line-by-line, extracts Elo headers and `[%clk ...]` clock timestamps, computes per-ply board threat states (`src/core/threatFeatures.ts`) and legal-move counterfactual ranks, and optionally annotates positions/candidates with Stockfish MultiPV & centipawn loss (CPL).
+- **Python Statistical Analysis (`analysis/`)**
+  - Models move selection (counterfactual percentile tests & McFadden conditional logit), next-ply opponent error/blunder induction (clustered-SE OLS & logistic GLM), and win-probability calibration (`StratifiedGroupKFold`), generating a Markdown report, CSV coefficient tables, and diagnostic PNG plots.
 
 ## Screenshots
 
@@ -93,26 +97,70 @@ Then switch **Engine Backend** to **Local UCI Bridge** in the UI, enter your loc
 
 ## Research Pipeline (Headless Extractor + Python Analysis)
 
-Extract tidy `games`, `plies`, and `candidates` tables (`.jsonl` and `.csv`) from large `.pgn` archives:
+### 1. Headless PGN Extractor (`headless/`)
+
+Extract tidy `games`, `plies`, and `candidates` tables (`.jsonl` and/or `.csv`, gitignored under `out/`) from large `.pgn` archives or the bundled sample games:
 
 ```bash
-# Using bundled Stockfish (MultiPV + CPL + counterfactual legal-move threat deltas)
+# Quick test on the 3 bundled sample games using bundled Stockfish
+npm run extract -- --sample --depth 8 --multipv 4 --emit-candidates --out ./out
+
+# Extract a custom PGN archive with Stockfish MultiPV + CPL + legal-move candidates
 npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --depth 10 --multipv 5
 
-# Or fast threat-only extraction without engine evaluation
+# Fast threat-only extraction without engine evaluation
 npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --no-engine
 
-# Or pass a native UCI binary
+# Use a native UCI binary instead of bundled Node Stockfish
 npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --engine /opt/homebrew/bin/stockfish
 ```
 
-Then run the Python statistical analysis package (see [analysis/README.md](analysis/README.md)):
+**Common CLI flags:** `--max-games <n>`, `--sample-every <k>`, `--xray`, `--weighting count|value`, `--decay <lambda>`, `--format jsonl|csv|both`.
+
+**Extracted tables:**
+- `games.{jsonl,csv}`: game metadata, `white_elo`, `black_elo`, `time_control`, `eco`, `result_score_white`, `total_plies`.
+- `plies.{jsonl,csv}`: clock seconds (`[%clk ...]`), `eval_before_white_cp`, `cpl`, `next_ply_cpl`, spatial/temporal control, hanging-piece values, king-zone pressure, unresolved threats, move deltas (`threat_created`, `tension_delta`, `king_zone_delta`), and counterfactual percentile ranks among all legal moves.
+- `candidates.{jsonl,csv}` *(with `--emit-candidates`)*: every legal move per ply with threat/control deltas, `is_chosen`, and `engine_mover_cp` / `engine_rank` for MultiPV-scored candidates.
+
+### 2. Python Statistical Analysis (`analysis/`)
+
+Install the package (Python 3.11+):
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e "./analysis[dev]"
+```
+
+Run the automated CLI report and diagnostic charts (gitignored under `reports/`):
+
+```bash
 chessflow-analyze --data-dir ./out --report-dir ./reports
+```
+
+This outputs `reports/report.md`, CSV coefficient tables, and PNG plots covering:
+1. **Counterfactual Move Selection** ([choice_model.py](analysis/chessflow_analysis/choice_model.py)): one-sample percentile rank tests against the `0.50` random baseline and McFadden fixed-effects `ConditionalLogit` over `(game_id, ply)` choice sets.
+2. **Opponent Error & Blunder Induction** ([blunder_model.py](analysis/chessflow_analysis/blunder_model.py)): game-clustered OLS on `log1p(next_ply_cpl)` and logistic GLM on `next_ply_is_blunder` ($\text{CPL}_{t+1} \ge 150$).
+3. **Win-Probability Calibration** ([outcome_model.py](analysis/chessflow_analysis/outcome_model.py)): `StratifiedGroupKFold` comparison of `eval_cp` alone vs. `eval_cp` + threat/control features (ROC-AUC, log-loss, Brier score).
+
+You can also explore interactively in the starter notebook at [analysis/notebooks/threat_role_exploration.ipynb](analysis/notebooks/threat_role_exploration.ipynb). See [analysis/README.md](analysis/README.md) for more details.
+
+## Repository Structure
+
+```text
+chessFlow/
+├── src/          # React + TypeScript web UI, board, heatmaps, and shared threatFeatures.ts
+├── bridge/       # Optional local WebSocket-to-UCI bridge for native chess engines
+├── headless/     # Streaming PGN parser, Node Stockfish/UCI runner, and CLI dataset extractor
+├── analysis/     # Python `chessflow-analysis` package, CLI reporter, notebook, and pytest suite
+└── docs/         # Walkthrough screenshots
+```
+
+## Tests
+
+```bash
+npm test                                    # TypeScript / Vitest suite (core + headless)
+.venv/bin/pytest analysis/tests -v          # Python statistical analysis tests
 ```
 
 ## Keyboard Shortcuts
