@@ -17,6 +17,40 @@ An interactive chess analysis and play web app that renders **per-ply heatmaps**
   - **Stockfish 17.1 Lite WASM** runs in a browser Web Worker out-of-the-box for **Analyze** mode (evaluation bar, best-move arrow, MultiPV lines) or **Play as White / Play as Black** (adjustable search depth and skill level).
   - **Optional Local UCI Bridge** (`bridge/server.ts`) relays WebSocket UCI commands to any native UCI binary installed on your machine (such as native Stockfish or Leela Chess Zero).
 
+## Screenshots
+
+The walkthrough below follows a game from the opening move through middlegame tactics to the late-game conversion:
+
+### 1. Opening Position — Symmetric Control & Engine Analysis (`Ply 0/33`)
+
+![ChessFlow opening position showing Net Balance heatmap and Stockfish analysis](docs/screenshot4.jpg)
+
+- **Game & PGN Timeline**: Bundled classic game (*Paul Morphy vs Duke Karl / Count Isouard*, Paris Opera) positioned at `Ply 0/33` with the **Per-Ply Control & Tension** sparkline, ply scrubber, playback speed (`1x`), and full move list.
+- **Threat & Control Heatmap**: **Cumulative Scope** set to **Per-Ply Spatial**, **Layer View** on **Net Balance** (Black red vs. White blue), **Piece Weighting** on **Count (+1)**, **Heatmap Opacity** at `72%`, and **Square Scores** enabled — showing balanced opening influence (`W Ctrl: 38`, `B Ctrl: 38`, `Net: 0`, `Tension: 0`).
+- **Chess Engine (UCI)**: **Stockfish WASM** (`Stockfish 17.1 Lite WASM`) active in **Analyze** mode at **Search Depth 14**, displaying the evaluation bar (`+0.40`), green best-move arrow (`e2 → e4`), and MultiPV candidate lines.
+
+### 2. Middlegame — Flipped Board & Net Balance (`Ply 25/82`)
+
+![ChessFlow middlegame position with flipped board and Net Balance heatmap](docs/screenshot2.jpg)
+
+- **Board Orientation & Move Tracking**: **Flip Board** enabled (Black at the bottom) at `Ply 25/82` (*Donald Byrne vs Robert James Fischer*, Rosenwald Memorial) after `13. bxc3`, with last-move square highlights (`b2`–`c3`) and updated board totals (`W Ctrl: 61`, `B Ctrl: 57`, `Net: +4`, `Tension: 13`).
+- **Timeline Sparkline**: The **Per-Ply Control & Tension** chart plots the game's shifting control and contested-square curve with a vertical cursor synced to the current ply.
+- **Live Engine Evaluation**: **Stockfish WASM** (**Analyze**, `Depth 14`) updates the evaluation bar (`-1.70`), draws the best-move arrow for `13... Nxe4`, and lists the top MultiPV lines.
+
+### 3. Middlegame — Tension Layer on Contested Squares (`Ply 25/82`)
+
+![ChessFlow middlegame position switched to the Tension layer view](docs/screenshot3.jpg)
+
+- **Layer View: Tension**: Switching **Layer View** from **Net Balance** to **Tension** (`Calm → Contested` amber scale) isolates the `13` squares contested by both sides in the exact same position.
+- **Contested Square Scores**: Numeric **Square Scores** switch to `White/Black` attacker counts (for example `3/1` on `d4`, `1/3` on `d5`, and `2/1` on `a6`) so tactical focal points stand out immediately alongside the engine's `13... Nxe4` recommendation.
+
+### 4. Late Game — Control Shift & Conversion (`Ply 52/82`)
+
+![ChessFlow late-game position showing Black control dominance and -5.41 evaluation](docs/screenshot1.jpg)
+
+- **Endgame Control Dominance**: Later in the game (`Ply 52/82` after `26... Rxa2`), the **Per-Ply Spatial** **Net Balance** layer visualizes Black's decisive territorial takeover (`W Ctrl: 37`, `B Ctrl: 62`, `Net: -25`, `Tension: 17`) with last-move highlights on `a4`–`a2`.
+- **Sparkline Progression & Engine Depth**: The **Per-Ply Control & Tension** sparkline shows the crossover into Black's favor, while **Stockfish WASM** (`Depth 14`) reports `-5.41` with the best-move arrow pointing to `27. Kh2`.
+
 ## Quick Start
 
 Requires Node.js 20+ and npm.
