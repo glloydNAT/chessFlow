@@ -1,10 +1,11 @@
-import { Copy, FileUp, Sparkles, X } from 'lucide-react';
+import { Copy, Download, FileUp, Sparkles, X } from 'lucide-react';
 import { useState, type ChangeEvent } from 'react';
 import { SAMPLE_PGNS } from '../data/samplePgns';
 
 interface PgnLoaderModalProps {
   open: boolean;
   currentExportPgn: string;
+  currentThreatCsv: string;
   onClose: () => void;
   onLoadPgnText: (rawText: string) => string | null;
 }
@@ -12,6 +13,7 @@ interface PgnLoaderModalProps {
 export function PgnLoaderModal({
   open,
   currentExportPgn,
+  currentThreatCsv,
   onClose,
   onLoadPgnText,
 }: PgnLoaderModalProps) {
@@ -47,6 +49,16 @@ export function PgnLoaderModal({
     } catch {
       // fallback ignore
     }
+  };
+
+  const handleDownloadThreatCsv = () => {
+    const blob = new Blob([currentThreatCsv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'chessflow_threats.csv';
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -99,9 +111,14 @@ export function PgnLoaderModal({
           </label>
           {error && <div className="error-box">{error}</div>}
           <div className="modal-footer-actions">
-            <button type="button" className="btn-secondary" onClick={handleCopyCurrent}>
-              <Copy size={14} /> {copied ? 'Copied Current PGN!' : 'Copy Current Board PGN'}
-            </button>
+            <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+              <button type="button" className="btn-secondary" onClick={handleCopyCurrent}>
+                <Copy size={14} /> {copied ? 'Copied Current PGN!' : 'Copy Current PGN'}
+              </button>
+              <button type="button" className="btn-secondary" onClick={handleDownloadThreatCsv}>
+                <Download size={14} /> Export Threat CSV
+              </button>
+            </div>
             <button
               type="button"
               className="btn-primary"

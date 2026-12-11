@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chessflow-analysis"
+version = "0.1.0"
+description = "Statistical analysis tools for ChessFlow per-ply threat, tension, and engine evaluation datasets."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "matplotlib>=3.8",
+  "numpy>=1.26",
+  "pandas>=2.2",
+  "scikit-learn>=1.5",
+  "scipy>=1.13",
+  "statsmodels>=0.14",
+]
+
+[project.optional-dependencies]
+dev = [
+  "jupyter>=1.0",
+  "pytest>=8.0",
+]
+
+[project.scripts]
+chessflow-analyze = "chessflow_analysis.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["chessflow_analysis*"]

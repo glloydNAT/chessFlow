@@ -5,6 +5,16 @@ node_modules/
 dist/
 public/stockfish/
 coverage/
+out/
+reports/
+
+# Python environments & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+.ipynb_checkpoints/
 
 # Logs & OS files
 *.log

@@ -88,7 +88,32 @@ Then switch **Engine Backend** to **Local UCI Bridge** in the UI, enter your loc
 | `npm run bridge` | Start the local WebSocket-to-UCI engine bridge |
 | `npm run dev:full` | Run both `dev` and `bridge` concurrently |
 | `npm run build` | Type-check (`tsc --noEmit`) and build production bundle |
+| `npm run extract` | Run the headless PGN threat-feature & UCI dataset extractor |
 | `npm test` | Run Vitest unit tests |
+
+## Research Pipeline (Headless Extractor + Python Analysis)
+
+Extract tidy `games`, `plies`, and `candidates` tables (`.jsonl` and `.csv`) from large `.pgn` archives:
+
+```bash
+# Using bundled Stockfish (MultiPV + CPL + counterfactual legal-move threat deltas)
+npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --depth 10 --multipv 5
+
+# Or fast threat-only extraction without engine evaluation
+npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --no-engine
+
+# Or pass a native UCI binary
+npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --engine /opt/homebrew/bin/stockfish
+```
+
+Then run the Python statistical analysis package (see [analysis/README.md](analysis/README.md)):
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e "./analysis[dev]"
+chessflow-analyze --data-dir ./out --report-dir ./reports
+```
 
 ## Keyboard Shortcuts
 

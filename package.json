@@ -8,6 +8,7 @@
     "dev": "vite",
     "bridge": "tsx bridge/server.ts",
     "dev:full": "concurrently \"npm run dev\" \"npm run bridge\"",
+    "extract": "tsx headless/extract.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",

@@ -16,5 +16,5 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "bridge", "vite.config.ts"]
+  "include": ["src", "bridge", "headless", "vite.config.ts"]
 }

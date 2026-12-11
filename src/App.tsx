@@ -13,6 +13,7 @@ import {
   exportGameToPgn,
   parsePgnCollection,
 } from './core/pgn';
+import { buildGameThreatCsv } from './core/threatFeatures';
 import { formatEngineScore, scoreToWhitePercent } from './core/uciParser';
 import { SAMPLE_PGNS } from './data/samplePgns';
 import { BridgeEngine } from './engine/BridgeEngine';
@@ -529,6 +530,7 @@ export function App() {
       <PgnLoaderModal
         open={pgnModalOpen}
         currentExportPgn={exportGameToPgn(activeGame)}
+        currentThreatCsv={buildGameThreatCsv(activeGame.plies, spatial, temporal)}
         onClose={() => setPgnModalOpen(false)}
         onLoadPgnText={handleLoadPgnText}
       />
