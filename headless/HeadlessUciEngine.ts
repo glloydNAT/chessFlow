@@ -30,6 +30,11 @@ export function getBundledStockfishPath(): string {
   );
 }
 
+export interface UciEngineOptions {
+  threads?: number;
+  hashMb?: number;
+}
+
 /**
  * Headless Node UCI engine controller supporting either a native UCI binary
  * or the bundled Stockfish 17.1 Lite JS/WASM package.
@@ -39,10 +44,12 @@ export class HeadlessUciEngine {
   private buffer = '';
   private lineWaiters: Array<(line: string) => void> = [];
   private binaryPath: string | undefined;
+  private uciOptions: UciEngineOptions;
   private currentMultiPv = 1;
 
-  constructor(binaryPath?: string) {
+  constructor(binaryPath?: string, uciOptions: UciEngineOptions = {}) {
     this.binaryPath = binaryPath;
+    this.uciOptions = uciOptions;
   }
 
   async init(): Promise<string> {
@@ -84,6 +91,12 @@ export class HeadlessUciEngine {
       }
       return line === 'uciok';
     });
+    if (this.uciOptions.threads && this.uciOptions.threads > 0) {
+      this.sendRaw(`setoption name Threads value ${Math.round(this.uciOptions.threads)}`);
+    }
+    if (this.uciOptions.hashMb && this.uciOptions.hashMb > 0) {
+      this.sendRaw(`setoption name Hash value ${Math.round(this.uciOptions.hashMb)}`);
+    }
     await this.sendAndWaitFor('isready', (line) => line === 'readyok');
     return engineName;
   }

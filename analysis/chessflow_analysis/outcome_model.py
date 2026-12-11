@@ -52,12 +52,15 @@ def evaluate_outcome_calibration(
     y = df["result_score_white"].astype(int).to_numpy()
     groups = df["game_id"].astype(str).to_numpy()
 
-    x_base = df[["eval_before_white_cp"]].astype(float).to_numpy()
+    df["eval_clipped_cp"] = df["eval_before_white_cp"].clip(lower=-1500.0, upper=1500.0)
+    df["mean_cum_net_control"] = df["cum_net_control_white"] / df["ply"].clip(lower=1)
+
+    x_base = df[["eval_clipped_cp"]].astype(float).to_numpy()
     threat_cols = [
-        "eval_before_white_cp",
+        "eval_clipped_cp",
         "net_control_white",
         "board_tension",
-        "cum_net_control_white",
+        "mean_cum_net_control",
     ]
     if "net_king_pressure_mover" in df.columns and "mover_color" in df.columns:
         sign = np.where(df["mover_color"] == "w", 1.0, -1.0)

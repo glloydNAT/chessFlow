@@ -15,6 +15,7 @@ from chessflow_analysis.choice_model import (
 from chessflow_analysis.cli import run_analysis
 from chessflow_analysis.loader import load_dataset
 from chessflow_analysis.outcome_model import evaluate_outcome_calibration
+from chessflow_analysis.validation import run_validation
 
 
 def _build_synthetic_dataset(tmp_dir: Path, n_games: int = 12, plies_per_game: int = 12) -> Path:
@@ -201,3 +202,7 @@ def test_statistical_models_and_cli_report(tmp_path: Path) -> None:
     assert (report_dir / "choice_odds_ratios.png").exists()
     assert (report_dir / "blunder_rate_by_tension.png").exists()
     assert (report_dir / "outcome_calibration.png").exists()
+
+    val_path = run_validation(data_dir, report_dir / "validation_report.md")
+    assert val_path.exists()
+    assert (report_dir / "feature_correlations.csv").exists()

@@ -38,6 +38,8 @@ def _build_design_matrix(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     for out_col, src_col in numeric_specs:
         if src_col in df.columns and df[src_col].notna().sum() >= max(10, int(0.5 * len(df))):
             filled = df[src_col].fillna(df[src_col].median())
+            if src_col == "abs_eval_before_cp":
+                filled = filled.clip(lower=0.0, upper=1500.0)
             if filled.std(ddof=0) > 1e-9:
                 x[out_col] = zscore_series(filled)
                 feature_names.append(out_col)

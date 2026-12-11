@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -55,5 +55,41 @@ describe('headless PGN stream helpers', () => {
 
     const pliesCsv = readFileSync(join(outDir, 'plies.csv'), 'utf8').trim().split('\n');
     expect(pliesCsv).toHaveLength(34); // header + 33 plies
+  });
+
+  it('shards and merges parallel --workers cleanly with unique game IDs and single CSV header', async () => {
+    const outDir = mkdtempSync(join(tmpdir(), 'chessflow-parallel-'));
+    tempDirs.push(outDir);
+
+    const stats = await runExtraction({
+      useSample: true,
+      outDir,
+      format: 'both',
+      maxGames: 3,
+      depth: 6,
+      multipv: 2,
+      noEngine: true,
+      includeXray: false,
+      weighting: 'count',
+      decay: 1.0,
+      emitCandidates: false,
+      sampleEvery: 1,
+      workers: 2,
+    });
+
+    expect(stats.gamesProcessed).toBe(3);
+    expect(stats.pliesWritten).toBe(202);
+    expect(existsSync(join(outDir, '.shards'))).toBe(false);
+
+    const gamesRows = readFileSync(join(outDir, 'games.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
+    expect(gamesRows).toHaveLength(3);
+    const ids = new Set(gamesRows.map((g) => g.game_id));
+    expect(ids).toEqual(new Set(['g_000001', 'g_000002', 'g_000003']));
+
+    const pliesCsvLines = readFileSync(join(outDir, 'plies.csv'), 'utf8').trim().split('\n');
+    expect(pliesCsvLines).toHaveLength(203); // 1 header + 202 plies
   });
 });

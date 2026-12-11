@@ -8,7 +8,6 @@ import type {
   SquareMetrics,
   TemporalHeatmapFrame,
   TemporalSquareAccumulator,
-  WeightingMode,
 } from '../types/chess';
 
 export interface BoardPiece {
@@ -127,8 +126,96 @@ function canSupportRay(piece: BoardPiece, isDiagonal: boolean): boolean {
   return isDiagonal ? piece.type === 'b' : piece.type === 'r';
 }
 
-function getPieceWeight(type: PieceType, weighting: WeightingMode): number {
-  return weighting === 'value' ? PIECE_WEIGHTS[type] : 1;
+export type InfluenceVisitor = (
+  fromIndex: number,
+  piece: BoardPiece,
+  toIndex: number,
+  weight: number,
+  isXray: boolean,
+) => void;
+
+/**
+ * Shared piece-influence traversal for a 64-square board array.
+ * Invokes `visitor` for every square influenced by every piece on `board`.
+ */
+export function walkBoardInfluence(
+  board: (BoardPiece | null)[],
+  options: Pick<HeatmapOptions, 'weighting' | 'includeXray'>,
+  visitor: InfluenceVisitor,
+): void {
+  const valueWeighted = options.weighting === 'value';
+
+  for (let fromIndex = 0; fromIndex < 64; fromIndex++) {
+    const piece = board[fromIndex];
+    if (!piece) continue;
+    const row = Math.floor(fromIndex / 8);
+    const col = fromIndex % 8;
+    const weight = valueWeighted ? PIECE_WEIGHTS[piece.type] : 1;
+
+    if (piece.type === 'p') {
+      const dr = piece.color === 'w' ? -1 : 1;
+      const tr = row + dr;
+      if (tr >= 0 && tr < 8) {
+        if (col - 1 >= 0) visitor(fromIndex, piece, tr * 8 + (col - 1), weight, false);
+        if (col + 1 < 8) visitor(fromIndex, piece, tr * 8 + (col + 1), weight, false);
+      }
+      continue;
+    }
+
+    if (piece.type === 'n') {
+      for (const [dr, dc] of KNIGHT_DELTAS) {
+        const tr = row + dr;
+        const tc = col + dc;
+        if (tr >= 0 && tr < 8 && tc >= 0 && tc < 8) {
+          visitor(fromIndex, piece, tr * 8 + tc, weight, false);
+        }
+      }
+      continue;
+    }
+
+    if (piece.type === 'k') {
+      for (const [dr, dc] of KING_DELTAS) {
+        const tr = row + dr;
+        const tc = col + dc;
+        if (tr >= 0 && tr < 8 && tc >= 0 && tc < 8) {
+          visitor(fromIndex, piece, tr * 8 + tc, weight, false);
+        }
+      }
+      continue;
+    }
+
+    const dirs =
+      piece.type === 'b' ? DIAG_DIRS : piece.type === 'r' ? ORTHO_DIRS : ALL_SLIDE_DIRS;
+
+    for (const [dr, dc] of dirs) {
+      const isDiagonal = dr !== 0 && dc !== 0;
+      let r = row + dr;
+      let c = col + dc;
+      let xrayActive = false;
+
+      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
+        const idx = r * 8 + c;
+        const occupant = board[idx];
+        visitor(fromIndex, piece, idx, weight, xrayActive);
+
+        if (occupant) {
+          if (
+            options.includeXray &&
+            occupant.color === piece.color &&
+            canSupportRay(occupant, isDiagonal)
+          ) {
+            xrayActive = true;
+            r += dr;
+            c += dc;
+            continue;
+          }
+          break;
+        }
+        r += dr;
+        c += dc;
+      }
+    }
+  }
 }
 
 /**
@@ -152,15 +239,7 @@ export function computeSpatialHeatmap(
     contributors: [],
   }));
 
-  const addInfluence = (
-    fromIndex: number,
-    piece: BoardPiece,
-    toRow: number,
-    toCol: number,
-    isXray: boolean,
-  ) => {
-    if (toRow < 0 || toRow >= 8 || toCol < 0 || toCol >= 8) return;
-    const toIndex = toRow * 8 + toCol;
+  walkBoardInfluence(board, options, (fromIndex, piece, toIndex, weight, isXray) => {
     const target = board[toIndex];
     const role: SquareContributor['role'] = !target
       ? 'control'
@@ -168,9 +247,7 @@ export function computeSpatialHeatmap(
         ? 'defend'
         : 'attack';
 
-    const weight = getPieceWeight(piece.type, options.weighting);
     const cell = squares[toIndex];
-
     if (piece.color === 'w') {
       cell.whiteScore += weight;
       cell.whiteCount += 1;
@@ -188,67 +265,7 @@ export function computeSpatialHeatmap(
       role,
       isXray,
     });
-  };
-
-  for (let fromIndex = 0; fromIndex < 64; fromIndex++) {
-    const piece = board[fromIndex];
-    if (!piece) continue;
-    const row = Math.floor(fromIndex / 8);
-    const col = fromIndex % 8;
-
-    if (piece.type === 'p') {
-      const dr = piece.color === 'w' ? -1 : 1;
-      addInfluence(fromIndex, piece, row + dr, col - 1, false);
-      addInfluence(fromIndex, piece, row + dr, col + 1, false);
-      continue;
-    }
-
-    if (piece.type === 'n') {
-      for (const [dr, dc] of KNIGHT_DELTAS) {
-        addInfluence(fromIndex, piece, row + dr, col + dc, false);
-      }
-      continue;
-    }
-
-    if (piece.type === 'k') {
-      for (const [dr, dc] of KING_DELTAS) {
-        addInfluence(fromIndex, piece, row + dr, col + dc, false);
-      }
-      continue;
-    }
-
-    const dirs =
-      piece.type === 'b' ? DIAG_DIRS : piece.type === 'r' ? ORTHO_DIRS : ALL_SLIDE_DIRS;
-
-    for (const [dr, dc] of dirs) {
-      const isDiagonal = dr !== 0 && dc !== 0;
-      let r = row + dr;
-      let c = col + dc;
-      let xrayActive = false;
-
-      while (r >= 0 && r < 8 && c >= 0 && c < 8) {
-        const idx = r * 8 + c;
-        const occupant = board[idx];
-        addInfluence(fromIndex, piece, r, c, xrayActive);
-
-        if (occupant) {
-          if (
-            options.includeXray &&
-            occupant.color === piece.color &&
-            canSupportRay(occupant, isDiagonal)
-          ) {
-            xrayActive = true;
-            r += dr;
-            c += dc;
-            continue;
-          }
-          break;
-        }
-        r += dr;
-        c += dc;
-      }
-    }
-  }
+  });
 
   let totalWhiteControl = 0;
   let totalBlackControl = 0;

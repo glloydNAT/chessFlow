@@ -8,8 +8,8 @@ import type {
 } from '../types/chess';
 import {
   algebraicToIndex,
-  computeSpatialHeatmap,
   parseFenBoard,
+  walkBoardInfluence,
   type BoardPiece,
 } from './heatmap';
 
@@ -62,7 +62,6 @@ export interface CandidateThreatRecord {
   isChosen: boolean;
   isCapture: boolean;
   isCheck: boolean;
-  afterFen: string;
   threatCreated: number;
   attackValueDelta: number;
   hangingValueDelta: number;
@@ -303,8 +302,146 @@ function percentileRank(values: number[], target: number): number {
   return (below + 0.5 * Math.max(0, equal - 1)) / (values.length - 1);
 }
 
+interface FastThreatScratch {
+  whiteScore: Float64Array;
+  blackScore: Float64Array;
+  whiteCount: Uint8Array;
+  blackCount: Uint8Array;
+  minEnemyAttackerVal: Uint8Array;
+}
+
+function createFastThreatScratch(): FastThreatScratch {
+  return {
+    whiteScore: new Float64Array(64),
+    blackScore: new Float64Array(64),
+    whiteCount: new Uint8Array(64),
+    blackCount: new Uint8Array(64),
+    minEnemyAttackerVal: new Uint8Array(64),
+  };
+}
+
+function computeFastBoardSummary(
+  board: (BoardPiece | null)[],
+  heatmapOptions: Pick<HeatmapOptions, 'weighting' | 'includeXray'>,
+  scratch: FastThreatScratch,
+): {
+  netControl: number;
+  totalTension: number;
+  centerNetControl: number;
+  pressureOnWhiteKing: number;
+  pressureOnBlackKing: number;
+  attackValueByWhite: number;
+  attackValueByBlack: number;
+  hangingValueOfWhite: number;
+  hangingValueOfBlack: number;
+} {
+  scratch.whiteScore.fill(0);
+  scratch.blackScore.fill(0);
+  scratch.whiteCount.fill(0);
+  scratch.blackCount.fill(0);
+  scratch.minEnemyAttackerVal.fill(255);
+
+  walkBoardInfluence(board, heatmapOptions, (_fromIndex, piece, toIndex, weight) => {
+    if (piece.color === 'w') {
+      scratch.whiteScore[toIndex] += weight;
+      scratch.whiteCount[toIndex] += 1;
+    } else {
+      scratch.blackScore[toIndex] += weight;
+      scratch.blackCount[toIndex] += 1;
+    }
+
+    const target = board[toIndex];
+    if (target && target.color !== piece.color) {
+      const attackerVal = piece.type === 'k' ? 99 : THREAT_PIECE_VALUES[piece.type];
+      if (attackerVal < scratch.minEnemyAttackerVal[toIndex]) {
+        scratch.minEnemyAttackerVal[toIndex] = attackerVal;
+      }
+    }
+  });
+
+  let totalWhite = 0;
+  let totalBlack = 0;
+  let totalTension = 0;
+  let attackValueByWhite = 0;
+  let attackValueByBlack = 0;
+  let hangingValueOfWhite = 0;
+  let hangingValueOfBlack = 0;
+  let whiteKingIdx = -1;
+  let blackKingIdx = -1;
+
+  for (let idx = 0; idx < 64; idx++) {
+    const wScore = scratch.whiteScore[idx];
+    const bScore = scratch.blackScore[idx];
+    totalWhite += wScore;
+    totalBlack += bScore;
+    totalTension += wScore < bScore ? wScore : bScore;
+
+    const piece = board[idx];
+    if (!piece) continue;
+
+    if (piece.type === 'k') {
+      if (piece.color === 'w') whiteKingIdx = idx;
+      else blackKingIdx = idx;
+    }
+
+    const val = THREAT_PIECE_VALUES[piece.type];
+    const wCnt = scratch.whiteCount[idx];
+    const bCnt = scratch.blackCount[idx];
+
+    if (piece.color === 'b' && wCnt > 0) {
+      attackValueByWhite += val;
+      if (wCnt > bCnt || scratch.minEnemyAttackerVal[idx] < val) {
+        hangingValueOfBlack += val;
+      }
+    } else if (piece.color === 'w' && bCnt > 0) {
+      attackValueByBlack += val;
+      if (bCnt > wCnt || scratch.minEnemyAttackerVal[idx] < val) {
+        hangingValueOfWhite += val;
+      }
+    }
+  }
+
+  let centerNetControl = 0;
+  for (let i = 0; i < CENTER_INDICES.length; i++) {
+    const idx = CENTER_INDICES[i];
+    centerNetControl += scratch.whiteScore[idx] - scratch.blackScore[idx];
+  }
+
+  const computeKingPressure = (kingIdx: number, defender: PieceColor): number => {
+    if (kingIdx === -1) return 0;
+    const kr = Math.floor(kingIdx / 8);
+    const kc = kingIdx % 8;
+    let pressure = 0;
+    for (let dr = -1; dr <= 1; dr++) {
+      const r = kr + dr;
+      if (r < 0 || r >= 8) continue;
+      for (let dc = -1; dc <= 1; dc++) {
+        const c = kc + dc;
+        if (c < 0 || c >= 8) continue;
+        const idx = r * 8 + c;
+        const diff = scratch.whiteScore[idx] - scratch.blackScore[idx];
+        pressure += defender === 'w' ? -diff : diff;
+      }
+    }
+    return pressure;
+  };
+
+  return {
+    netControl: totalWhite - totalBlack,
+    totalTension,
+    centerNetControl,
+    pressureOnWhiteKing: computeKingPressure(whiteKingIdx, 'w'),
+    pressureOnBlackKing: computeKingPressure(blackKingIdx, 'b'),
+    attackValueByWhite,
+    attackValueByBlack,
+    hangingValueOfWhite,
+    hangingValueOfBlack,
+  };
+}
+
 /**
  * Evaluates threat/control deltas across every legal move from `beforeFen`
+ * using direct in-memory 64-square board mutation (no per-candidate FEN strings),
  * and computes the chosen move's counterfactual rank within that legal choice set.
  */
 export function evaluateLegalMoveThreats(
@@ -314,8 +451,9 @@ export function evaluateLegalMoveThreats(
 ): ChoiceSetSummary {
   const chess = new Chess(beforeFen);
   const mover = chess.turn();
-  const beforeSpatial = computeSpatialHeatmap(0, beforeFen, heatmapOptions);
-  const beforeState = extractBoardThreatState(beforeFen, beforeSpatial);
+  const board = parseFenBoard(beforeFen);
+  const scratch = createFastThreatScratch();
+  const beforeState = computeFastBoardSummary(board, heatmapOptions, scratch);
 
   const beforeAttackByMover =
     mover === 'w' ? beforeState.attackValueByWhite : beforeState.attackValueByBlack;
@@ -330,12 +468,60 @@ export function evaluateLegalMoveThreats(
 
   for (const mv of legalMoves) {
     const uci = `${mv.from}${mv.to}${mv.promotion ?? ''}`;
-    chess.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
-    const afterFen = chess.fen();
-    const isCheck = chess.inCheck();
-    const afterSpatial = computeSpatialHeatmap(0, afterFen, heatmapOptions);
-    const afterState = extractBoardThreatState(afterFen, afterSpatial);
-    chess.undo();
+    const fromIdx = algebraicToIndex(mv.from);
+    const toIdx = algebraicToIndex(mv.to);
+
+    const origFrom = board[fromIdx];
+    const origTo = board[toIdx];
+
+    // Apply move in-place on 64-square board
+    board[fromIdx] = null;
+    board[toIdx] = mv.promotion
+      ? { color: mover, type: mv.promotion as PieceType }
+      : origFrom;
+
+    let epIdx = -1;
+    let origEp: BoardPiece | null = null;
+    if (mv.flags.includes('e')) {
+      epIdx = Math.floor(fromIdx / 8) * 8 + (toIdx % 8);
+      origEp = board[epIdx];
+      board[epIdx] = null;
+    }
+
+    let rookFromIdx = -1;
+    let rookToIdx = -1;
+    let origRookFrom: BoardPiece | null = null;
+    let origRookTo: BoardPiece | null = null;
+    if (mv.flags.includes('k')) {
+      const rowBase = Math.floor(fromIdx / 8) * 8;
+      rookFromIdx = rowBase + 7;
+      rookToIdx = rowBase + 5;
+      origRookFrom = board[rookFromIdx];
+      origRookTo = board[rookToIdx];
+      board[rookFromIdx] = null;
+      board[rookToIdx] = origRookFrom;
+    } else if (mv.flags.includes('q')) {
+      const rowBase = Math.floor(fromIdx / 8) * 8;
+      rookFromIdx = rowBase;
+      rookToIdx = rowBase + 3;
+      origRookFrom = board[rookFromIdx];
+      origRookTo = board[rookToIdx];
+      board[rookFromIdx] = null;
+      board[rookToIdx] = origRookFrom;
+    }
+
+    const afterState = computeFastBoardSummary(board, heatmapOptions, scratch);
+
+    // Restore in-place board
+    if (rookFromIdx !== -1) {
+      board[rookFromIdx] = origRookFrom;
+      board[rookToIdx] = origRookTo;
+    }
+    if (epIdx !== -1) {
+      board[epIdx] = origEp;
+    }
+    board[fromIdx] = origFrom;
+    board[toIdx] = origTo;
 
     const afterAttackByMover =
       mover === 'w' ? afterState.attackValueByWhite : afterState.attackValueByBlack;
@@ -352,6 +538,7 @@ export function evaluateLegalMoveThreats(
     const centerControlDelta =
       (afterState.centerNetControl - beforeState.centerNetControl) * sign;
     const netControlDelta = (afterState.netControl - beforeState.netControl) * sign;
+    const isCheck = mv.san.endsWith('+') || mv.san.endsWith('#');
 
     candidates.push({
       uci,
@@ -359,7 +546,6 @@ export function evaluateLegalMoveThreats(
       isChosen: uci === actualMoveUci,
       isCapture: Boolean(mv.captured),
       isCheck,
-      afterFen,
       threatCreated,
       attackValueDelta,
       hangingValueDelta,

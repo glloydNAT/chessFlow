@@ -1,4 +1,4 @@
-import { DEFAULT_POSITION } from 'chess.js';
+import { Chess, DEFAULT_POSITION } from 'chess.js';
 import { describe, expect, it } from 'vitest';
 import { computeSpatialHeatmap } from './heatmap';
 import {
@@ -72,5 +72,66 @@ describe('threatFeatures', () => {
     expect(choice.candidates.filter((c) => c.isChosen)).toHaveLength(1);
     expect(choice.chosenThreatPctRank).toBeGreaterThanOrEqual(0);
     expect(choice.chosenThreatPctRank).toBeLessThanOrEqual(1);
+  });
+
+  it('matches FEN-based computeSpatialHeatmap across castling, en passant, promotion, and X-ray modes', () => {
+    const testPositions = [
+      // White can castle kingside or queenside; black pawn on d5 can be captured or pushed against
+      'r3k2r/pppq1ppp/2npbn2/3pp3/4P3/2NPBN2/PPPQ1PPP/R3K2R w KQkq - 0 8',
+      // En passant on d6 + pawn promotion on g8
+      '4k3/6P1/8/3pP3/8/8/8/4K3 w - d6 0 1',
+    ];
+
+    for (const fen of testPositions) {
+      for (const includeXray of [false, true]) {
+        for (const weighting of ['count', 'value'] as const) {
+          const chess = new Chess(fen);
+          const mover = chess.turn();
+          const sign = mover === 'w' ? 1 : -1;
+          const beforeSp = computeSpatialHeatmap(0, fen, { weighting, includeXray });
+          const beforeSt = extractBoardThreatState(fen, beforeSp);
+
+          const fast = evaluateLegalMoveThreats(fen, '', { weighting, includeXray });
+          const moves = chess.moves({ verbose: true });
+          expect(fast.legalMoveCount).toBe(moves.length);
+
+          for (const mv of moves) {
+            const uci = `${mv.from}${mv.to}${mv.promotion ?? ''}`;
+            const cand = fast.candidates.find((c) => c.uci === uci)!;
+            expect(cand).toBeDefined();
+
+            chess.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
+            const afterFen = chess.fen();
+            const afterSp = computeSpatialHeatmap(0, afterFen, { weighting, includeXray });
+            const afterSt = extractBoardThreatState(afterFen, afterSp);
+            const expectedCheck = chess.inCheck();
+            chess.undo();
+
+            const expAttackDelta =
+              (mover === 'w' ? afterSt.attackValueByWhite : afterSt.attackValueByBlack) -
+              (mover === 'w' ? beforeSt.attackValueByWhite : beforeSt.attackValueByBlack);
+            const expHangingDelta =
+              (mover === 'w' ? afterSt.hangingValueOfBlack : afterSt.hangingValueOfWhite) -
+              (mover === 'w' ? beforeSt.hangingValueOfBlack : beforeSt.hangingValueOfWhite);
+            const expKingDelta =
+              (mover === 'w' ? afterSt.pressureOnBlackKing : afterSt.pressureOnWhiteKing) -
+              (mover === 'w' ? beforeSt.pressureOnBlackKing : beforeSt.pressureOnWhiteKing);
+
+            expect(cand.isCheck).toBe(expectedCheck);
+            expect(cand.attackValueDelta).toBe(expAttackDelta);
+            expect(cand.hangingValueDelta).toBe(expHangingDelta);
+            expect(cand.threatCreated).toBe(expAttackDelta + expHangingDelta);
+            expect(cand.tensionDelta).toBe(afterSt.totalTension - beforeSt.totalTension);
+            expect(cand.kingZoneDelta).toBe(expKingDelta);
+            expect(cand.centerControlDelta).toBe(
+              (afterSt.centerNetControl - beforeSt.centerNetControl) * sign,
+            );
+            expect(cand.netControlDelta).toBe(
+              (afterSt.netControl - beforeSt.netControl) * sign,
+            );
+          }
+        }
+      }
+    }
   });
 });

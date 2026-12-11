@@ -112,10 +112,13 @@ npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --dep
 npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --no-engine
 
 # Use a native UCI binary instead of bundled Node Stockfish
-npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --engine /opt/homebrew/bin/stockfish
+npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --engine /usr/local/bin/stockfish
+
+# Parallelize across CPU cores with native Stockfish
+npm run extract -- --input path/to/games.pgn --out ./out --emit-candidates --engine /usr/local/bin/stockfish --workers 12 --depth 8
 ```
 
-**Common CLI flags:** `--max-games <n>`, `--sample-every <k>`, `--xray`, `--weighting count|value`, `--decay <lambda>`, `--format jsonl|csv|both`.
+**Common CLI flags:** `--max-games <n>`, `--sample-every <k>`, `--workers <n>`, `--threads <n>`, `--hash <mb>`, `--xray`, `--weighting count|value`, `--decay <lambda>`, `--format jsonl|csv|both`.
 
 **Extracted tables:**
 - `games.{jsonl,csv}`: game metadata, `white_elo`, `black_elo`, `time_control`, `eco`, `result_score_white`, `total_plies`.

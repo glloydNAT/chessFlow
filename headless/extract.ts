@@ -1,5 +1,15 @@
-import { createWriteStream, mkdirSync, type WriteStream } from 'node:fs';
-import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  createReadStream,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  rmSync,
+  type WriteStream,
+} from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { computeGameHeatmaps } from '../src/core/heatmap';
 import { parsePgnGame } from '../src/core/pgn';
 import {
@@ -39,6 +49,11 @@ export interface ExtractConfig {
   decay: number;
   emitCandidates: boolean;
   sampleEvery: number;
+  workers?: number;
+  threads?: number;
+  hashMb?: number;
+  shardIndex?: number;
+  shardTotal?: number;
 }
 
 export function parseCliArgs(argv: string[]): ExtractConfig {
@@ -55,6 +70,7 @@ export function parseCliArgs(argv: string[]): ExtractConfig {
     decay: 1.0,
     emitCandidates: false,
     sampleEvery: 1,
+    workers: 1,
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -79,6 +95,16 @@ export function parseCliArgs(argv: string[]): ExtractConfig {
     else if (arg === '--emit-candidates') cfg.emitCandidates = true;
     else if (arg === '--sample-every' && argv[i + 1]) {
       cfg.sampleEvery = Math.max(1, Number(argv[++i]));
+    } else if (arg === '--workers' && argv[i + 1]) {
+      cfg.workers = Math.max(1, Math.round(Number(argv[++i])));
+    } else if (arg === '--threads' && argv[i + 1]) {
+      cfg.threads = Math.max(1, Math.round(Number(argv[++i])));
+    } else if (arg === '--hash' && argv[i + 1]) {
+      cfg.hashMb = Math.max(1, Math.round(Number(argv[++i])));
+    } else if (arg === '--shard-index' && argv[i + 1]) {
+      cfg.shardIndex = Math.max(0, Math.round(Number(argv[++i])));
+    } else if (arg === '--shard-total' && argv[i + 1]) {
+      cfg.shardTotal = Math.max(1, Math.round(Number(argv[++i])));
     }
   }
 
@@ -143,9 +169,158 @@ export interface ExtractStats {
   candidatesWritten: number;
 }
 
+const EXTRACT_FILE = fileURLToPath(import.meta.url);
+const EXTRACT_DIR = dirname(EXTRACT_FILE);
+
+function buildWorkerArgs(cfg: ExtractConfig, shardIdx: number, shardTotal: number, shardOut: string): string[] {
+  const args: string[] = [];
+  if (cfg.inputPath) args.push('--input', cfg.inputPath);
+  if (cfg.useSample) args.push('--sample');
+  args.push('--out', shardOut);
+  args.push('--format', cfg.format);
+  if (Number.isFinite(cfg.maxGames)) args.push('--max-games', String(cfg.maxGames));
+  args.push('--depth', String(cfg.depth));
+  if (cfg.movetimeMs !== undefined) args.push('--movetime', String(cfg.movetimeMs));
+  args.push('--multipv', String(cfg.multipv));
+  if (cfg.enginePath) args.push('--engine', cfg.enginePath);
+  if (cfg.noEngine) args.push('--no-engine');
+  if (cfg.includeXray) args.push('--xray');
+  args.push('--weighting', cfg.weighting);
+  args.push('--decay', String(cfg.decay));
+  if (cfg.emitCandidates) args.push('--emit-candidates');
+  args.push('--sample-every', String(cfg.sampleEvery));
+  if (cfg.threads !== undefined) args.push('--threads', String(cfg.threads));
+  if (cfg.hashMb !== undefined) args.push('--hash', String(cfg.hashMb));
+  args.push('--workers', '1', '--shard-index', String(shardIdx), '--shard-total', String(shardTotal));
+  return args;
+}
+
+async function mergeShardedFiles(
+  shardDirs: string[],
+  outDir: string,
+  table: string,
+  ext: 'jsonl' | 'csv',
+): Promise<void> {
+  const destPath = join(outDir, `${table}.${ext}`);
+  const outStream = createWriteStream(destPath, { encoding: 'utf8' });
+  let wroteHeader = false;
+
+  for (const dir of shardDirs) {
+    const srcPath = join(dir, `${table}.${ext}`);
+    if (!existsSync(srcPath)) continue;
+
+    const rl = createInterface({
+      input: createReadStream(srcPath, { encoding: 'utf8' }),
+      crlfDelay: Infinity,
+    });
+    let lineIdx = 0;
+    for await (const line of rl) {
+      if (ext === 'csv' && lineIdx === 0) {
+        lineIdx += 1;
+        if (wroteHeader) continue;
+        wroteHeader = true;
+      } else {
+        lineIdx += 1;
+      }
+      if (line.length > 0) {
+        outStream.write(`${line}\n`);
+      }
+    }
+  }
+
+  await new Promise<void>((res) => outStream.end(() => res()));
+}
+
+async function runParallelExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
+  const workers = Math.max(1, cfg.workers ?? 1);
+  mkdirSync(cfg.outDir, { recursive: true });
+  const shardsRoot = join(cfg.outDir, '.shards');
+  rmSync(shardsRoot, { recursive: true, force: true });
+  mkdirSync(shardsRoot, { recursive: true });
+
+  const localTsx = resolve(EXTRACT_DIR, '../node_modules/.bin/tsx');
+  const cmd = existsSync(localTsx) ? localTsx : 'npx';
+  const shardDirs = Array.from({ length: workers }, (_, i) => join(shardsRoot, `w${i}`));
+
+  console.log(`[chessflow-extract] Spawning ${workers} parallel worker(s)...`);
+
+  const statsPerWorker = await Promise.all(
+    shardDirs.map(
+      (shardDir, idx) =>
+        new Promise<ExtractStats>((resolvePromise, reject) => {
+          mkdirSync(shardDir, { recursive: true });
+          const workerArgs = buildWorkerArgs(cfg, idx, workers, shardDir);
+          const spawnArgs = existsSync(localTsx)
+            ? [EXTRACT_FILE, ...workerArgs]
+            : ['tsx', EXTRACT_FILE, ...workerArgs];
+
+          const child = spawn(cmd, spawnArgs, {
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (d: Buffer) => {
+            stdout += d.toString('utf8');
+          });
+          child.stderr.on('data', (d: Buffer) => {
+            stderr += d.toString('utf8');
+          });
+
+          child.on('error', reject);
+          child.on('close', (code) => {
+            if (code !== 0) {
+              reject(
+                new Error(
+                  `Worker ${idx} exited with code ${code}: ${stderr || stdout}`,
+                ),
+              );
+              return;
+            }
+            const m = stdout.match(
+              /Done:\s+(\d+)\s+games,\s+(\d+)\s+plies,\s+(\d+)\s+candidates/,
+            );
+            resolvePromise({
+              gamesProcessed: m ? Number(m[1]) : 0,
+              pliesWritten: m ? Number(m[2]) : 0,
+              candidatesWritten: m ? Number(m[3]) : 0,
+            });
+          });
+        }),
+    ),
+  );
+
+  const tables = cfg.emitCandidates
+    ? ['games', 'plies', 'candidates']
+    : ['games', 'plies'];
+  const exts: Array<'jsonl' | 'csv'> =
+    cfg.format === 'both' ? ['jsonl', 'csv'] : [cfg.format];
+
+  for (const table of tables) {
+    for (const ext of exts) {
+      await mergeShardedFiles(shardDirs, cfg.outDir, table, ext);
+    }
+  }
+
+  rmSync(shardsRoot, { recursive: true, force: true });
+
+  return statsPerWorker.reduce(
+    (acc, s) => ({
+      gamesProcessed: acc.gamesProcessed + s.gamesProcessed,
+      pliesWritten: acc.pliesWritten + s.pliesWritten,
+      candidatesWritten: acc.candidatesWritten + s.candidatesWritten,
+    }),
+    { gamesProcessed: 0, pliesWritten: 0, candidatesWritten: 0 },
+  );
+}
+
 export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
   if (!cfg.inputPath && !cfg.useSample) {
     throw new Error('Provide --input <file.pgn> or --sample');
+  }
+
+  if ((cfg.workers ?? 1) > 1 && cfg.shardIndex === undefined) {
+    return runParallelExtraction(cfg);
   }
 
   mkdirSync(cfg.outDir, { recursive: true });
@@ -158,9 +333,14 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
 
   let engine: HeadlessUciEngine | null = null;
   if (!cfg.noEngine) {
-    engine = new HeadlessUciEngine(cfg.enginePath);
+    engine = new HeadlessUciEngine(cfg.enginePath, {
+      threads: cfg.threads,
+      hashMb: cfg.hashMb,
+    });
     const engineName = await engine.init();
-    console.log(`[chessflow-extract] Engine ready: ${engineName}`);
+    if (cfg.shardIndex === undefined || cfg.shardIndex === 0) {
+      console.log(`[chessflow-extract] Engine ready: ${engineName}`);
+    }
   }
 
   const heatmapOpts = {
@@ -172,6 +352,9 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
   let gamesProcessed = 0;
   let pliesWritten = 0;
   let candidatesWritten = 0;
+  let rawIdx = 0;
+  const shardIndex = cfg.shardIndex ?? 0;
+  const shardTotal = cfg.shardTotal ?? 1;
 
   async function* rawGameSource(): AsyncGenerator<string> {
     if (cfg.inputPath) {
@@ -185,23 +368,27 @@ export async function runExtraction(cfg: ExtractConfig): Promise<ExtractStats> {
 
   try {
     for await (const rawPgn of rawGameSource()) {
-      if (gamesProcessed >= cfg.maxGames) break;
+      if (rawIdx >= cfg.maxGames) break;
+      const currentOrdinal = rawIdx;
+      rawIdx += 1;
+      if (currentOrdinal % shardTotal !== shardIndex) continue;
 
       let game;
       try {
-        game = parsePgnGame(rawPgn, gamesProcessed);
+        game = parsePgnGame(rawPgn, currentOrdinal);
       } catch {
         continue;
       }
       if (game.plies.length <= 1) continue;
 
-      const gameId = `g_${String(gamesProcessed + 1).padStart(6, '0')}`;
+      const gameId = `g_${String(currentOrdinal + 1).padStart(6, '0')}`;
       const whiteElo = parseEloHeader(game.headers.WhiteElo);
       const blackElo = parseEloHeader(game.headers.BlackElo);
       const resultScoreWhite = parseResultScoreWhite(game.headers.Result);
 
       gamesWriter.writeRow({
         game_id: gameId,
+        archive_source: game.headers.ArchiveSource ?? '',
         event: game.headers.Event ?? '',
         date: game.headers.Date ?? '',
         white: game.headers.White ?? '',

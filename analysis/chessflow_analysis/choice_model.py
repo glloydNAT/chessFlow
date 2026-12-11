@@ -147,7 +147,12 @@ def fit_conditional_logit(
 
     for out_col, src_col in candidate_specs:
         if src_col in df.columns and df[src_col].std(ddof=0) > 1e-9:
-            df[out_col] = zscore_series(df[src_col])
+            series = (
+                df[src_col].clip(lower=-1500.0, upper=1500.0)
+                if src_col == "engine_mover_cp"
+                else df[src_col]
+            )
+            df[out_col] = zscore_series(series)
             feature_cols.append(out_col)
 
     for bin_col in ["is_capture", "is_check"]:
